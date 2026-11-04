@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools >= 77.0.30"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["teamsleuth*"]
+
+[tool.setuptools.package-data]
+"teamsleuth._vendor.qt_themes" = ["LICENSE"]
+"teamsleuth" = ["assets/*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "teamsleuth.__init__.__version__"}
+
+[project]
+name = "teamsleuth"
+dynamic = ["version"]
+dependencies = [
+    "dfindexeddb",
+    "python-snappy",
+    "zstd",
+    "brotli",
+    "PyQt6",
+]
+requires-python = ">=3.10"
+authors = [
+  {name = "Corey Forman (digitalsleuth)", email = "corey@digitalsleuth.ca"}
+]
+maintainers = [
+  {name = "Corey Forman (digitalsleuth)", email = "corey@digitalsleuth.ca"}
+]
+description = "Parser for Microsoft Teams (new Teams / WebView2), built on dfindexeddb"
+readme = "README.md"
+keywords = ["digital forensics", "dfir", "microsoft teams", "indexeddb", "leveldb"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Programming Language :: Python :: 3",
+  "Operating System :: OS Independent"
+]
+
+[project.optional-dependencies]
+build = ["pyinstaller"]
+test = ["pytest", "ruff"]
+
+[project.gui-scripts]
+teamsleuth = "teamsleuth.gui.main:gui"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+markers = ["sample: needs a real folder of extracted Teams data (pass --sample <folder> or set TEAMSLEUTH_SAMPLE)"]
+
+[tool.ruff]
+line-length = 200
+extend-exclude = ["teamsleuth/_vendor"]
+
+[tool.ruff.lint]
+select = ["F", "E7", "E9", "B"]
+ignore = ["B905", "B008", "B007"]
