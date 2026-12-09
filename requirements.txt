@@ -1,0 +1,6 @@
+dfindexeddb>=20260210
+python-snappy
+cramjam
+zstd
+brotli
+PyQt6>=6.11

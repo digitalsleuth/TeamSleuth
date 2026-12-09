@@ -3,9 +3,11 @@
 # Output:      dist\TeamSleuth v<version>.exe  (one file, no console window)
 
 import re
+import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_submodules
+from PyQt6 import QtCore
 from PyInstaller.utils.win32.versioninfo import (
     FixedFileInfo,
     StringFileInfo,
@@ -15,6 +17,13 @@ from PyInstaller.utils.win32.versioninfo import (
     VarStruct,
     VSVersionInfo,
 )
+
+if tuple(int(part) for part in QtCore.QT_VERSION_STR.split('.')[:2]) < (6, 11):
+    raise SystemExit(
+        f'TeamSleuth needs Qt 6.11 or later, but {sys.executable} has Qt {QtCore.QT_VERSION_STR} '
+        f'from {Path(QtCore.__file__).parent}. Install PyQt6 6.11 or later for that Python '
+        '(pip install -U "PyQt6>=6.11") and build again.'
+    )
 
 root = Path(SPECPATH)
 __version__ = re.search(
@@ -65,7 +74,7 @@ a = Analysis(
         (str(root / 'teamsleuth' / 'assets'), 'teamsleuth/assets'),
         (str(root / 'teamsleuth' / '_vendor' / 'qt_themes' / 'LICENSE'), 'teamsleuth/_vendor/qt_themes'),
     ],
-    hiddenimports=collect_submodules('dfindexeddb') + ['snappy', 'cramjam', 'zstd', 'brotli'],
+    hiddenimports=collect_submodules('dfindexeddb', filter=lambda name: '.plugins' not in name and not name.endswith('.cli')) + ['snappy', 'cramjam', 'zstd', 'brotli'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -1,34 +1,33 @@
+"""The audit trail: a chain of entries kept inside the case file."""
+
 import getpass
 import hashlib
 import platform
 import sqlite3
 import threading
+from collections.abc import Iterable
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from teamsleuth import __appname__, casefile, log
+from teamsleuth.aliases import Row, Rows
 
 COLUMNS = ("id", "time", "user", "host", "app", "action", "detail", "chain")
 FIELDS = COLUMNS[1:-1]
 SEPARATOR = "\x1f"
 KEYS_LISTED = 12
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS audit (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    time TEXT NOT NULL,
-    user TEXT,
-    host TEXT,
-    app TEXT,
-    action TEXT NOT NULL,
-    detail TEXT,
-    chain TEXT NOT NULL
-)
-"""
-state = {"path": "", "paused": False}
-pending = []
+FOLDER_ADDED = "Folder added to the case"
+SOURCE_REMOVED = "Data source removed from the case"
+ITEMS_REMOVED = "Items removed from the case"
+CHECKSUM_AFTER = "parsed contents checksum after: "
+state: dict[str, Any] = {"path": "", "paused": False}
+pending: Rows = []
 lock = threading.RLock()
 
 
-def entry(action, detail=""):
+def entry(action: str, detail: Any = "") -> Row:
+    """Make an audit entry for an action, stamped with the time, user and computer."""
     try:
         user = getpass.getuser()
     except (OSError, KeyError, ImportError):
@@ -36,27 +35,31 @@ def entry(action, detail=""):
     return {"time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), "user": user, "host": platform.node(), "app": __appname__, "action": action, "detail": str(detail)}
 
 
-def chain_of(previous, item):
+def chain_of(previous: str, item: Row) -> str:
+    """Give the chain value for an entry that follows the previous one."""
     return hashlib.sha256(f"{previous}\n{SEPARATOR.join(str(item[name]) for name in FIELDS)}".encode("utf-8")).hexdigest()
 
 
-def keys_text(keys):
+def keys_text(keys: Iterable[str]) -> str:
+    """List item keys, cutting a long list short."""
     keys = list(keys)
     return ", ".join(keys[:KEYS_LISTED]) + (f", … (and {len(keys) - KEYS_LISTED:,} more)" if len(keys) > KEYS_LISTED else "")
 
 
-def base_of(connection):
+def base_of(connection: sqlite3.Connection) -> str:
+    """Give the checksum that the audit chain starts from."""
     try:
-        row = connection.execute("SELECT value FROM meta WHERE key = ?", (casefile.DIGEST_KEY,)).fetchone()
+        found = dict(connection.execute("SELECT key, value FROM meta WHERE key IN (?, ?)", (casefile.AUDIT_BASE_KEY, casefile.DIGEST_KEY)))
     except sqlite3.Error:
         return ""
-    return row[0] if row else ""
+    return found.get(casefile.AUDIT_BASE_KEY, found.get(casefile.DIGEST_KEY, ""))
 
 
-def append(path, items):
+def append(path: str | Path, items: Iterable[Row]) -> None:
+    """Add entries to the audit trail of a case file."""
     connection = sqlite3.connect(path, timeout=5)
     try:
-        connection.execute(SCHEMA)
+        connection.execute(casefile.AUDIT_SCHEMA)
         last = connection.execute("SELECT chain FROM audit ORDER BY id DESC LIMIT 1").fetchone()
         previous = last[0] if last else base_of(connection)
         for item in items:
@@ -67,7 +70,8 @@ def append(path, items):
         connection.close()
 
 
-def flush():
+def flush() -> None:
+    """Write waiting entries to the attached case file."""
     with lock:
         if not state["path"] or state["paused"] or not pending:
             return
@@ -79,44 +83,51 @@ def flush():
             pending.clear()
 
 
-def attach(path):
+def attach(path: str | Path) -> None:
+    """Start writing entries to a case file."""
     with lock:
         state["path"] = str(path)
     flush()
 
 
-def detach():
+def detach() -> None:
+    """Stop writing entries and drop those waiting."""
     with lock:
         state["path"], state["paused"] = "", False
         pending.clear()
 
 
-def pause():
+def pause() -> None:
+    """Hold entries back until resume is called."""
     with lock:
         state["paused"] = True
 
 
-def resume():
+def resume() -> None:
+    """Write the entries that were held back."""
     with lock:
         state["paused"] = False
     flush()
 
 
-def record(action, detail=""):
+def record(action: str, detail: Any = "") -> None:
+    """Add an entry to the audit trail and the log."""
     log.info("Audit: %s%s", action, f" — {detail}" if detail else "")
     with lock:
         pending.append(entry(action, detail))
     flush()
 
 
-def rows_of(connection):
+def rows_of(connection: sqlite3.Connection) -> Rows:
+    """Read the entries of an open case file."""
     try:
         return [dict(zip(COLUMNS, row)) for row in connection.execute(f"SELECT {', '.join(COLUMNS)} FROM audit ORDER BY id")]
     except sqlite3.Error:
         return []
 
 
-def read(path):
+def read(path: str | Path) -> Rows:
+    """Read the entries of a case file."""
     connection = casefile.open_case_file(path)
     try:
         return rows_of(connection)
@@ -124,13 +135,15 @@ def read(path):
         connection.close()
 
 
-def entries():
+def entries() -> Rows:
+    """Give the stored entries followed by those still waiting."""
     with lock:
         path, waiting = state["path"], list(pending)
     return (read(path) if path else []) + [{"id": None, **item, "chain": ""} for item in waiting]
 
 
-def check_chain(path):
+def check_chain(path: str | Path) -> tuple[int, int | None]:
+    """Check the chain; give the number of entries and the ID of the first that does not fit."""
     connection = casefile.open_case_file(path)
     try:
         previous = base_of(connection)

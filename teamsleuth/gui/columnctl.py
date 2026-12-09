@@ -1,6 +1,14 @@
-import json
+"""Lets the user reorder, hide and resize the columns of a table, and remembers the layout."""
 
-from PyQt6.QtCore import QObject, Qt, QTimer
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from PyQt6.QtCore import QObject, QPoint, Qt, QTimer
+from PyQt6.QtGui import QAction
+from PyQt6.QtWidgets import QTableView
 
 from teamsleuth.gui.tagging import StickyMenu
 from teamsleuth.scheme import settings
@@ -10,10 +18,11 @@ KEY_PREFIX = "columns/"
 
 
 class ColumnControl(QObject):
-    def __init__(self, table, key=None, reset_widths=None, tail=None, before_tail=None):
+    def __init__(self, table: QTableView, key: str | None = None, reset_widths: Callable[[], Any] | None = None, tail: int | None = None, before_tail: int | None = None) -> None:
+        """Take control of a table's header, and restore a saved layout if there is a key."""
         super().__init__(table)
         self.table = table
-        self.key = key
+        self.key: Any = key
         self.reset_widths = reset_widths
         self.tail = tail
         self.header = table.horizontalHeader()
@@ -36,15 +45,18 @@ class ColumnControl(QObject):
             self.header.sectionMoved.connect(lambda *_: self.timer.start())
             self.header.sectionResized.connect(lambda *_: self.timer.start())
 
-    def shown(self):
+    def shown(self) -> list[int]:
+        """List the visible columns in the order shown."""
         order = [self.header.logicalIndex(visual) for visual in range(self.header.count())]
         return [logical for logical in order if not self.header.isSectionHidden(logical)]
 
-    def _stretch(self):
+    def _stretch(self) -> None:
+        """Stretch the last visible column unless it is the tail column."""
         if self.tail is not None:
             self.header.setStretchLastSection(self.shown()[-1] != self.tail)
 
-    def _layout(self):
+    def _layout(self) -> dict[str, Any]:
+        """Describe the order, hidden columns and widths now."""
         shown = self.shown()
         skipped = {self.tail, shown[-1] if self.header.stretchLastSection() else None}
         return {
@@ -53,7 +65,8 @@ class ColumnControl(QObject):
             "widths": {str(logical): self.header.sectionSize(logical) for logical in shown if logical not in skipped},
         }
 
-    def _restore(self):
+    def _restore(self) -> None:
+        """Apply the saved layout, if there is a usable one."""
         text = settings().value(KEY_PREFIX + self.key, "", type=str)
         try:
             layout = json.loads(text) if text else None
@@ -69,7 +82,8 @@ class ColumnControl(QObject):
         except (ValueError, KeyError, TypeError):
             return
 
-    def _save(self):
+    def _save(self) -> None:
+        """Save the layout, or forget it if it is the default."""
         store = settings()
         layout = self._layout()
         if layout == self.default:
@@ -78,10 +92,11 @@ class ColumnControl(QObject):
             store.setValue(KEY_PREFIX + self.key, json.dumps(layout, separators=(",", ":")))
         store.sync()
 
-    def _menu(self, position):
+    def _menu(self, position: QPoint) -> None:
+        """Show the menu that hides, shows and resets columns."""
         model = self.table.model()
         menu = StickyMenu(self.table)
-        actions = []
+        actions: list[QAction | None] = []
         for visual in range(self.header.count()):
             logical = self.header.logicalIndex(visual)
             action = menu.addAction(str(model.headerData(logical, Qt.Orientation.Horizontal)).replace("&", "&&"))
@@ -95,24 +110,28 @@ class ColumnControl(QObject):
         menu.addAction("Reset columns").triggered.connect(self.reset)
         menu.exec(self.header.mapToGlobal(position))
 
-    def _guard(self, actions):
+    def _guard(self, actions: Sequence[QAction | None]) -> None:
+        """Keep the last visible column from being hidden."""
         checked = [action for action in actions if action.isChecked()]
         for action in actions:
             action.setEnabled(not (len(checked) == 1 and action.isChecked()))
 
-    def _toggle(self, logical, show, actions):
+    def _toggle(self, logical: int, show: bool, actions: Sequence[QAction | None]) -> None:
+        """Show or hide a column."""
         self.header.setSectionHidden(logical, not show)
         self._stretch()
         self._guard(actions)
         self.timer.start()
 
-    def show_all(self):
+    def show_all(self) -> None:
+        """Show every column."""
         for logical in range(self.header.count()):
             self.header.setSectionHidden(logical, False)
         self._stretch()
         self.timer.start()
 
-    def reset(self):
+    def reset(self) -> None:
+        """Show every column in the default order and width."""
         self.show_all()
         for visual, logical in enumerate(self.default["order"]):
             self.header.moveSection(self.header.visualIndex(logical), visual)

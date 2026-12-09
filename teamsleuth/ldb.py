@@ -1,15 +1,22 @@
+"""Reads other Chromium LevelDB folders (Local Storage, Session Storage, service workers) into records."""
+
 import contextlib
 import io
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
+from teamsleuth.aliases import Cancel, Progress
 from teamsleuth.idb import (
     DELETED_KIND,
     IdbDump,
     IdbRecord,
     check_cancel,
     collect_versions,
+    listed_versions,
     read_manifest,
-    version_states,
+    split_versions,
+    storage_flags,
 )
 from teamsleuth import log
 from teamsleuth.util import fmt_ts, from_chromium_us, loads_loose, norm_path, parse_protobuf
@@ -37,18 +44,21 @@ PREVIEW_BYTES = 96
 PRINTABLE_RATIO = 0.85
 
 
-def _text(raw):
+def _text(raw: bytes) -> str:
+    """Decode bytes as UTF-8, keeping what cannot be decoded as escapes."""
     return raw.decode("utf-8", "backslashreplace")
 
 
-def _is_texty(raw):
+def _is_texty(raw: bytes) -> bool:
+    """Tell whether bytes look like text."""
     if not raw:
         return True
     text = raw.decode("utf-8", "replace")
     return sum(char.isprintable() or char in "\r\n\t" for char in text) / len(text) >= PRINTABLE_RATIO
 
 
-def _generic_value(raw):
+def _generic_value(raw: bytes | None) -> Any:
+    """Show a value as JSON or text, or as a hex preview when it is binary."""
     if raw is None:
         return None
     if _is_texty(raw):
@@ -56,7 +66,8 @@ def _generic_value(raw):
     return f"<{len(raw)} bytes> {raw[:PREVIEW_BYTES].hex()}"
 
 
-def _local_text(raw):
+def _local_text(raw: bytes) -> str:
+    """Decode a Local Storage string, which starts with a byte naming its encoding."""
     if not raw:
         return ""
     body = raw[1:]
@@ -67,11 +78,13 @@ def _local_text(raw):
     return raw.decode("utf-8", "replace")
 
 
-def _structured(text):
+def _structured(text: str) -> Any:
+    """Read text as JSON when it is, otherwise keep it as text."""
     return loads_loose(text) or text
 
 
-def decode_local(raw_key, raw_value, context):
+def decode_local(raw_key: bytes, raw_value: bytes | None, context: Any) -> tuple[str, str, Any]:
+    """Decode a Local Storage record into its origin, name and value."""
     if raw_key.startswith(b"_"):
         origin, _, name = raw_key[1:].partition(b"\x00")
         return _text(origin), _local_text(name), None if raw_value is None else _structured(_local_text(raw_value))
@@ -86,20 +99,22 @@ def decode_local(raw_key, raw_value, context):
     return "", _text(raw_key), _generic_value(raw_value)
 
 
-def prepare_session(groups):
-    origins = {}
+def prepare_session(groups: dict[bytes, Any]) -> dict[str, str]:
+    """Map Session Storage map IDs to their origins."""
+    origins: dict[str, str] = {}
     for raw_key, bucket in groups.items():
         if not raw_key.startswith(b"namespace-"):
             continue
         _, _, rest = raw_key.partition(b"-")
         _, _, origin = rest.partition(b"-")
         for item in bucket.values():
-            if item.value:
+            if item.value and not item.unverified:
                 origins[item.value.decode("ascii", "ignore")] = _text(origin)
     return origins
 
 
-def decode_session(raw_key, raw_value, context):
+def decode_session(raw_key: bytes, raw_value: bytes | None, context: Any) -> tuple[str, str, Any]:
+    """Decode a Session Storage record into its origin, name and value."""
     if raw_key.startswith(b"map-"):
         _, _, rest = raw_key.partition(b"-")
         map_id, _, name = rest.partition(b"-")
@@ -112,7 +127,8 @@ def decode_session(raw_key, raw_value, context):
     return "", _text(raw_key), _generic_value(raw_value)
 
 
-def decode_service_worker(raw_key, raw_value, context):
+def decode_service_worker(raw_key: bytes, raw_value: bytes | None, context: Any) -> tuple[str, str, Any]:
+    """Decode a service worker database record."""
     prefix, _, rest = raw_key.partition(b":")
     store = _text(prefix)
     key = _text(rest).replace("\x00", " | ")
@@ -127,18 +143,20 @@ def decode_service_worker(raw_key, raw_value, context):
     return store or "[meta]", key or _text(raw_key), _generic_value(raw_value)
 
 
-DECODERS = {
+DECODERS: dict[str, tuple[Callable[[bytes, bytes | None, Any], tuple[str, str, Any]], Callable[[dict[bytes, Any]], Any] | None]] = {
     KIND_LOCAL: (decode_local, None),
     KIND_SESSION: (decode_session, prepare_session),
     KIND_SERVICE_WORKER: (decode_service_worker, None),
 }
 
 
-def decode_generic(raw_key, raw_value, context):
+def decode_generic(raw_key: bytes, raw_value: bytes | None, context: Any) -> tuple[str, str, Any]:
+    """Decode a record of any other LevelDB folder."""
     return "", _text(raw_key), _generic_value(raw_value)
 
 
-def load_leveldb(folder, kind=KIND_GENERIC, progress=None, cancel=None):
+def load_leveldb(folder: str | Path, kind: str = KIND_GENERIC, progress: Progress | None = None, cancel: Cancel | None = None) -> IdbDump:
+    """Read a LevelDB folder of the given kind into a dump of records."""
     folder = Path(folder)
     dump = IdbDump(path=norm_path(folder), origin="", kind=kind)
     dump.files = [
@@ -146,15 +164,15 @@ def load_leveldb(folder, kind=KIND_GENERIC, progress=None, cancel=None):
     ]
     with contextlib.redirect_stderr(io.StringIO()):
         active = read_manifest(folder, dump)
-        groups = collect_versions(folder, dump, progress, cancel)
+        groups, damaged = collect_versions(folder, dump, progress, cancel)
     decoder, prepare = DECODERS.get(kind, (decode_generic, None))
     context = prepare(groups) if prepare else {}
     label = LABELS.get(kind, f"LevelDB ({folder.name})")
     for number, (raw_key, bucket) in enumerate(groups.items()):
         if number % 4096 == 0:
             check_cancel(cancel)
-        ordered = sorted(bucket.values(), key=lambda item: (item.seq, item.offset))
-        for item, state in zip(ordered, version_states(ordered)):
+        versions = listed_versions(*split_versions(bucket))
+        for item, state in versions:
             try:
                 store, key, value = decoder(
                     raw_key, None if item.kind == DELETED_KIND else item.value, context
@@ -177,12 +195,11 @@ def load_leveldb(folder, kind=KIND_GENERIC, progress=None, cancel=None):
                 seq=item.seq,
                 offset=item.offset,
                 files=item.files,
-                versions=len(ordered),
+                versions=len(versions),
                 error=error,
                 raw_preview=item.value[:PREVIEW_BYTES].hex() if error else "",
             )
-            if active and not any(name in active for name in item.files):
-                record.flags.append("orphaned-file")
+            record.flags.extend(storage_flags(item, state, active, damaged))
             dump.records.append(record)
     dump.records.sort(key=lambda item: (item.store, item.key_text, item.seq))
     dump.stats["records"] = len(dump.records)

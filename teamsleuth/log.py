@@ -1,3 +1,5 @@
+"""The program's log: kept in memory, and written beside the case file once one is open."""
+
 import collections
 import logging
 import os
@@ -6,6 +8,7 @@ import threading
 import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import Any
 
 from teamsleuth import __appname__
 
@@ -21,15 +24,16 @@ FALLBACK_FOLDER = ("digitalsleuth", "teamsleuth", "logs")
 
 logger = logging.getLogger(NAME)
 info, warning, error, exception = logger.info, logger.warning, logger.error, logger.exception
-state = {"path": "", "handler": None, "setup": False}
-recent = collections.deque(maxlen=RECENT_LINES)
-pending = []
-counts = collections.Counter()
+state: dict[str, Any] = {"path": "", "handler": None, "setup": False}
+recent: collections.deque[str] = collections.deque(maxlen=RECENT_LINES)
+pending: list[str] = []
+counts: collections.Counter[str] = collections.Counter()
 lock = threading.Lock()
 
 
 class MemoryHandler(logging.Handler):
-    def emit(self, record):
+    def emit(self, record: logging.LogRecord) -> None:
+        """Keep the formatted line in memory, and hold it until a log file exists."""
         line = self.format(record)
         with lock:
             recent.append(line)
@@ -37,7 +41,8 @@ class MemoryHandler(logging.Handler):
                 pending.append(line)
 
 
-def setup():
+def setup() -> None:
+    """Set up the logger once, with the in-memory handler."""
     if state["setup"]:
         return
     state["setup"] = True
@@ -50,22 +55,25 @@ def setup():
     logger.addHandler(handler)
 
 
-def path():
+def path() -> str:
+    """Give the path of the log file in use."""
     return state["path"]
 
 
-def fallback(name):
+def fallback(name: str) -> Path:
+    """Give a log path in the user's application data folder."""
     return Path(os.environ.get("APPDATA") or Path.home()).joinpath(*FALLBACK_FOLDER, name)
 
 
-def attach(case_path):
+def attach(case_path: str | Path) -> str:
+    """Write the log beside the case file; give the log's path, or nothing if none could be made."""
     detach(keep_recent=True)
     wanted = Path(case_path).with_name(Path(case_path).name + SUFFIX)
-    problems = []
+    problems: list[str] = []
     for candidate in (wanted, fallback(wanted.name)):
         try:
             candidate.parent.mkdir(parents=True, exist_ok=True)
-            handler = RotatingFileHandler(candidate, maxBytes=MAX_BYTES, backupCount=BACKUPS, encoding="utf-8")
+            handler: Any = RotatingFileHandler(candidate, maxBytes=MAX_BYTES, backupCount=BACKUPS, encoding="utf-8")
         except OSError as failure:
             problems.append(f"{candidate}: {failure}")
             continue
@@ -90,7 +98,16 @@ def attach(case_path):
     return ""
 
 
-def detach(keep_recent=False):
+def forget() -> None:
+    """Drop the lines kept in memory."""
+    with lock:
+        pending.clear()
+        recent.clear()
+        counts.clear()
+
+
+def detach(keep_recent: bool = False) -> None:
+    """Stop writing to the log file."""
     with lock:
         handler, state["handler"], state["path"] = state["handler"], None, ""
         if not keep_recent:
@@ -100,7 +117,8 @@ def detach(keep_recent=False):
         handler.close()
 
 
-def text():
+def text() -> str:
+    """Give the end of the log file, or the lines kept in memory."""
     location = state["path"]
     if location and os.path.exists(location):
         with open(location, "rb") as handle:
@@ -111,7 +129,8 @@ def text():
         return "\n".join(recent)
 
 
-def skipped(category, detail):
+def skipped(category: str, detail: str) -> None:
+    """Log something that was skipped, listing only the first few of each kind."""
     with lock:
         counts[category] += 1
         number = counts[category]
@@ -121,7 +140,8 @@ def skipped(category, detail):
         warning("%s: more of these follow; they are counted but not listed one by one", category)
 
 
-def summarize():
+def summarize() -> None:
+    """Log the totals of the kinds that had more than the listed few."""
     with lock:
         totals = [(category, number) for category, number in counts.items() if number > SAMPLE_LIMIT]
         counts.clear()

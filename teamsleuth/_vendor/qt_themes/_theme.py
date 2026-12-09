@@ -264,7 +264,7 @@ def _load(path: os.PathLike[str]) -> Theme:
 def _get_paths() -> tuple[pathlib.Path, ...]:
     """Return all paths to search for themes."""
 
-    paths = []
+    paths: list[pathlib.Path] = []
     if env_path := os.getenv(THEMES):
         paths.extend(pathlib.Path(path) for path in env_path.split(os.pathsep))
     logger.debug(f'Color themes paths: {paths}')

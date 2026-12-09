@@ -1,8 +1,14 @@
-from collections import defaultdict
-from pathlib import Path
+"""The Logs page and the Files page: log files with their lines, and the source files that are not parsed into tables."""
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QAction, QFont
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Callable, Collection, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from PyQt6.QtCore import QModelIndex, QPoint, Qt
+from PyQt6.QtGui import QAction, QShowEvent
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -21,16 +27,23 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from teamsleuth import audit, discover, ldb, log, logs, sources
+from teamsleuth import audit, discover, ldb, log, logs, reading, sources
+from teamsleuth.discover import Artifact
 from teamsleuth.files import SqliteSnapshot, read_json, read_text
 from teamsleuth.gui.columnctl import ColumnControl
+from teamsleuth.gui.fonts import mono_font
 from teamsleuth.gui.hexview import HexView
 from teamsleuth.gui.models import FilterProxy, RowsModel
-from teamsleuth.gui.pages import TablePage
-from teamsleuth.gui.views import raw_columns, raw_search_text
-from teamsleuth.render import esc, kv_table, record_details
+from teamsleuth.gui.pages import TablePage, colors_from_palette
+from teamsleuth.gui.views import raw_columns, raw_search_text, with_source
+from teamsleuth.render import Colors, esc, kv_table, record_details
+from teamsleuth.schema import unread_lines
 from teamsleuth.util import dumps, human_size
 
+if TYPE_CHECKING:
+    from teamsleuth.teamsbase import TeamsCase
+
+PARTLY_READ = "WARNING: parts of this database are damaged. Records can be missing from this list and from searches of it. Records in the “unverified” state come from data that failed its checksum; sound records read only from these files are flagged damaged-file."
 SEARCH_LIMIT = 20000
 TREE_WIDTH = 480
 LEVEL_FILTERS = ("All levels",) + logs.LEVELS
@@ -45,32 +58,36 @@ LINE_COLUMNS = [
     ("File", lambda r: r[0], 200),
     ("Line", lambda r: r[1], 55),
     ("Time (UTC)", lambda r: r[2], 150),
-    ("Local time", lambda r: r[3], 200),
+    ("Time as written", lambda r: r[3], 200),
     ("Thread", lambda r: r[4], 70),
     ("Level", lambda r: r[5], 50),
     ("Component", lambda r: r[6], 200),
     ("Message", lambda r: r[7], 700),
 ]
-MONO = "Consolas"
+LINE_TIME = "Time (UTC)"
 
 
-def line_detail(row, colors):
-    pairs = list(zip(("File", "Line", "Time (UTC)", "Local time", "Thread", "Level", "Component"), row[:7]))
-    return f"{kv_table(pairs, colors)}<h4>Message</h4><pre>{esc(row[7])}</pre>"
+def line_detail(row: Sequence[Any], colors: Colors) -> str:
+    """Build the details of a log line."""
+    pairs = list(zip(("File", *logs.COLUMNS[:-1]), row[:7]))
+    return f"{kv_table(pairs, colors)}<p><i>{esc(logs.TIME_NOTE)}</i></p><h4>Message</h4><pre>{esc(row[7])}</pre>"
 
 
 class LogsPage(QWidget):
-    def __init__(self, case, start_task, tags=None, parent=None):
+    def __init__(self, case: TeamsCase, start_task: Callable[..., Any], tags: Any = None, parent: QWidget | None = None) -> None:
+        """Build the page with a table of the log files above a table of the lines of the selected one."""
         super().__init__(parent)
         self.case = case
         self.start_task = start_task
-        self.files = TablePage(LOG_FILE_COLUMNS, stateful=False, tags=tags, tag_scope="log_files")
+        columns, layout_key = with_source(case.accounts, LOG_FILE_COLUMNS, "log_files")
+        self.files = TablePage(columns, stateful=False, tags=tags, tag_scope="log_files", layout_key=layout_key)
         rows = [dict(item, size_text=human_size(item["size"])) for item in case.log_files]
         self.files.set_rows(rows)
         self.level = QComboBox()
         self.level.addItems(LEVEL_FILTERS)
         self.search_all = QPushButton("Search all logs…")
         self.lines = TablePage(LINE_COLUMNS, detail=line_detail, stateful=False, extra_widgets=[self.level, self.search_all], layout_key="log_lines")
+        self.lines.enable_range(LINE_TIME)
         self.level.currentIndexChanged.connect(self._level)
         self.search_all.clicked.connect(self._search_all)
         self.files.table.selectionModel().currentRowChanged.connect(self._open)
@@ -83,46 +100,59 @@ class LogsPage(QWidget):
         layout.addWidget(splitter)
         self.first_open = True
 
-    def showEvent(self, event):
+    def showEvent(self, event: QShowEvent | None) -> None:
+        """Open the first log file the first time the page is shown."""
         super().showEvent(event)
         if self.first_open:
             self.first_open = False
             self._open(self.files.table.currentIndex())
 
-    def set_colors(self, colors):
+    def set_colors(self, colors: Colors) -> None:
+        """Colour the details of the log lines."""
         self.lines.set_colors(colors)
 
-    def reveal(self, index):
+    def reveal(self, index: int) -> Any:
+        """Select the log file at an index."""
         return self.files.reveal(index)
 
-    def reveal_target(self, line):
+    def reveal_target(self, line: Any) -> bool:
+        """Select a line of the open log file."""
         for number, row in enumerate(self.lines.model.rows):
             if row[1] == line:
                 return self.lines.reveal(number)
         return False
 
-    def _level(self, index):
+    def _level(self, index: int) -> None:
+        """Show only the lines of the chosen level."""
         level = LEVEL_FILTERS[index]
-        self.lines.set_predicate(None if index == 0 else lambda r: r[5] == level)
+        self.lines.set_predicate(None if index == 0 else lambda r: logs.level_of(r[5]) == level)
 
-    def _open(self, index, _previous=None):
+    def _open(self, index: QModelIndex, _previous: Any = None) -> None:
+        """Show the lines of the selected log file."""
         if not index.isValid():
             return
         item = self.files.proxy.row_at(index)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            self.lines.set_rows([(item["name"],) + row for row in logs.read_log(item["path"])])
+            try:
+                found = logs.read_log(item["path"])
+            except OSError as failure:
+                log.warning("The log %s could not be shown: %s", item["path"], failure)
+                found = [("", "", "", "", "", "", f"This log could not be read: {reading.why(failure)}")]  # type: ignore[list-item]
+            self.lines.set_rows([(item["name"],) + row for row in found])
         finally:
             QApplication.restoreOverrideCursor()
         self.level.setCurrentIndex(0)
 
-    def _search_all(self):
+    def _search_all(self) -> None:
+        """Ask for a text and search every log file for it as a task."""
         text, ok = QInputDialog.getText(self, "Search all logs", "Text to find (case-insensitive):")
         if not ok or not text:
             return
         paths = [item["path"] for item in self.case.log_files]
 
-        def found(result):
+        def found(result: Sequence[Any]) -> None:
+            """Show the lines the search found."""
             audit.record("Search of log files", f"“{text}” in {len(paths):,} file(s): {len(result):,} line(s)")
             self.lines.set_rows(result)
 
@@ -130,9 +160,10 @@ class LogsPage(QWidget):
 
 
 class SqlitePanel(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        """Build the panel with a list of the tables of a SQLite database and the rows of the chosen one."""
         super().__init__(parent)
-        self.snapshot = None
+        self.snapshot: SqliteSnapshot | None = None
         self.info = QLabel()
         self.info.setWordWrap(True)
         self.tables = QComboBox()
@@ -150,7 +181,8 @@ class SqlitePanel(QWidget):
         layout.addWidget(self.view, 1)
         self.tables.currentIndexChanged.connect(self._table)
 
-    def open(self, path):
+    def open(self, path: str) -> None:
+        """Open a read-only copy of a SQLite database."""
         self.close_snapshot()
         self.snapshot = SqliteSnapshot(path)
         self.tables.blockSignals(True)
@@ -162,7 +194,8 @@ class SqlitePanel(QWidget):
         self.info.setText(f"Opened a read-only temporary copy of {Path(path).name}{extra}. The original file is untouched. Showing up to 5,000 rows per table.")
         self._table(0)
 
-    def _table(self, _index):
+    def _table(self, _index: int) -> None:
+        """Show the rows of the chosen table."""
         name = self.tables.currentData()
         if not name:
             self.model.columns = []
@@ -174,14 +207,16 @@ class SqlitePanel(QWidget):
         for number in range(len(names)):
             self.view.setColumnWidth(number, 140)
 
-    def close_snapshot(self):
+    def close_snapshot(self) -> None:
+        """Close the copy of the database."""
         if self.snapshot:
             self.snapshot.close()
             self.snapshot = None
 
 
 class FilesPage(QWidget):
-    def __init__(self, case, labels, parent=None):
+    def __init__(self, case: TeamsCase, labels: dict[str, str], parent: QWidget | None = None) -> None:
+        """Build the page with a tree of the unparsed source files and a view of the selected one."""
         super().__init__(parent)
         self.case = case
         self.labels = labels
@@ -195,13 +230,19 @@ class FilesPage(QWidget):
         self.text = QPlainTextEdit()
         self.text.setReadOnly(True)
         self.text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.text.setFont(QFont(MONO))
+        self.text.setFont(mono_font())
         self.sqlite = SqlitePanel()
         self.records = TablePage(raw_columns(labels), detail=lambda record, colors: record_details(record, colors), search_hook=raw_search_text, layout_key="other_records")
+        self.records_note = QLabel()
+        self.records_note.setTextFormat(Qt.TextFormat.PlainText)
+        self.records_note.setWordWrap(True)
+        self.records_note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.records_note.hide()
+        self.records.layout().insertWidget(0, self.records_note)
         self.hex = HexView()
         for widget in (self.info, self.text, self.sqlite, self.records, self.hex):
             self.stack.addWidget(widget)
-        groups = defaultdict(list)
+        groups: defaultdict[str, list[Artifact]] = defaultdict(list)
         for item in case.artifacts:
             if item.kind not in discover.AUTO_KINDS and item.kind != discover.KIND_LOG:
                 groups[item.kind].append(item)
@@ -224,10 +265,12 @@ class FilesPage(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(splitter)
 
-    def set_colors(self, colors):
+    def set_colors(self, colors: Colors) -> None:
+        """Colour the details of the records."""
         self.records.set_colors(colors)
 
-    def reveal(self, index):
+    def reveal(self, index: int) -> bool:
+        """Select a source file by its index in the case; tell whether it is in the tree."""
         wanted = self.case.artifacts[index]
         for top in range(self.tree.topLevelItemCount()):
             group = self.tree.topLevelItem(top)
@@ -239,16 +282,27 @@ class FilesPage(QWidget):
                     return True
         return False
 
-    def reveal_target(self, table):
+    def reveal_target(self, table: str) -> None:
+        """Choose a table of the open SQLite database."""
         position = self.sqlite.tables.findData(table)
         if position >= 0 and self.stack.currentWidget() is self.sqlite:
             self.sqlite.tables.setCurrentIndex(position)
 
-    def release(self):
+    def show_sources(self, hidden: Collection[str], label_of: Callable[[str], str]) -> None:
+        """Hide the files that belong to the hidden data sources."""
+        for top in range(self.tree.topLevelItemCount()):
+            group = self.tree.topLevelItem(top)
+            for child in range(group.childCount()):
+                group.child(child).setHidden(label_of(group.child(child).data(0, Qt.ItemDataRole.UserRole).path) in hidden)
+            group.setHidden(all(group.child(child).isHidden() for child in range(group.childCount())))
+
+    def release(self) -> None:
+        """Close the open database copy and the file in the hex view."""
         self.sqlite.close_snapshot()
         self.hex.release()
 
-    def _menu(self, position):
+    def _menu(self, position: QPoint) -> None:
+        """Show the context menu of a file in the tree."""
         item = self.tree.itemAt(position)
         artifact = item.data(0, Qt.ItemDataRole.UserRole) if item else None
         if artifact is None or not sources.is_file(artifact.path):
@@ -259,12 +313,17 @@ class FilesPage(QWidget):
         menu.addAction(action)
         menu.exec(self.tree.viewport().mapToGlobal(position))
 
-    def _open_hex(self, artifact):
+    def _open_hex(self, artifact: Artifact) -> None:
+        """Show a file in the hex view."""
         self.sqlite.close_snapshot()
-        self.hex.open(artifact.path)
+        try:
+            self.hex.open(artifact.path)
+        except OSError as error:
+            self.hex.info.setText(f"Cannot read the file: {esc(error)}")
         self.stack.setCurrentWidget(self.hex)
 
-    def _selected(self):
+    def _selected(self) -> None:
+        """Show the selected file."""
         items = self.tree.selectedItems()
         artifact = items[0].data(0, Qt.ItemDataRole.UserRole) if items else None
         if artifact is None:
@@ -279,7 +338,8 @@ class FilesPage(QWidget):
         finally:
             QApplication.restoreOverrideCursor()
 
-    def _show(self, artifact):
+    def _show(self, artifact: Artifact) -> None:
+        """Show a file in the view that suits its kind."""
         self.hex.release()
         if artifact.kind == discover.KIND_OTHER and sources.is_file(artifact.path):
             self._open_hex(artifact)
@@ -298,6 +358,9 @@ class FilesPage(QWidget):
         elif artifact.kind == ldb.KIND_GENERIC:
             dump = ldb.load_leveldb(sources.resolve_folder(artifact.path), ldb.KIND_GENERIC)
             self.labels[dump.path] = artifact.rel
+            problems = unread_lines(dump)
+            self.records_note.setText("\n".join([PARTLY_READ, *problems]))
+            self.records_note.setVisible(bool(problems))
             self.records.set_rows(dump.records)
             self.stack.setCurrentWidget(self.records)
         else:
@@ -306,5 +369,5 @@ class FilesPage(QWidget):
                 discover.KIND_CACHE: "<p>Parsed — see the Web cache tab.</p>",
                 discover.KIND_OTHER: "<p>This is a folder, not a single file. Individual unparsed files open in the hex view; files inside IndexedDB blob stores are listed in the Blobs tab.</p>",
             }.get(artifact.kind, "")
-            self.info.setHtml(kv_table(pairs, {"dim": "#888888"}) + hint)
+            self.info.setHtml(kv_table(pairs, colors_from_palette(self.palette())) + hint)
             self.stack.setCurrentWidget(self.info)

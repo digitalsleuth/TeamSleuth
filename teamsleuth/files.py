@@ -1,10 +1,16 @@
+"""Reads files for the viewers: SQLite databases through a temporary snapshot, JSON and text files, and times hidden in database columns."""
+
+from __future__ import annotations
+
 import json
 import re
 import shutil
 import sqlite3
 from pathlib import Path
+from typing import Any
 
-from teamsleuth import sources
+from teamsleuth import reading, sources
+from teamsleuth.reading import PathLike
 from teamsleuth.util import fmt_ts, make_temp_dir
 
 SNAPSHOT_PREFIX = "teamsleuth_sqlite_"
@@ -22,27 +28,30 @@ UNIX_RANGES = (
 )
 
 
-def is_sqlite(path):
+def is_sqlite(path: PathLike) -> bool:
+    """Tell whether a file is a SQLite database."""
     try:
-        with open(sources.resolve(path), "rb") as handle:
+        with reading.whole(sources.resolve(path)) as handle:
             return handle.read(len(SQLITE_MAGIC)) == SQLITE_MAGIC
     except OSError:
         return False
 
 
-def read_json(path):
-    text = Path(sources.resolve(path)).read_text(encoding="utf-8-sig", errors="replace")
-    return json.loads(text)
+def read_json(path: PathLike) -> Any:
+    """Read a JSON file."""
+    return json.loads(reading.read_bytes(sources.resolve(path)).decode("utf-8-sig", errors="replace"))
 
 
-def read_text(path, limit=TEXT_LIMIT):
-    with open(sources.resolve(path), "rb") as handle:
+def read_text(path: PathLike, limit: int = TEXT_LIMIT) -> str:
+    """Read a text file, up to a limit."""
+    with reading.whole(sources.resolve(path)) as handle:
         data = handle.read(limit + 1)
     text = data[:limit].decode("utf-8", "replace")
     return text + ("\n… truncated …" if len(data) > limit else "")
 
 
-def smart_value(column, value):
+def smart_value(column: str | None, value: Any) -> Any:
+    """Show a database value readably: blobs as hex, and numbers in time columns as times."""
     if isinstance(value, (bytes, bytearray)):
         return f"<blob {len(value)} bytes> {bytes(value[:BLOB_PREVIEW]).hex()}"
     if not isinstance(value, int) or isinstance(value, bool) or not TIME_COLUMN_RE.search(column or ""):
@@ -56,28 +65,34 @@ def smart_value(column, value):
 
 
 class SqliteSnapshot:
-    def __init__(self, path):
+    def __init__(self, path: PathLike) -> None:
+        """Copy a database file, with its side files, to a temporary folder and open the copy."""
         self.source = Path(path)
         self.folder = Path(make_temp_dir(SNAPSHOT_PREFIX))
         self.copy = self.folder / self.source.name
-        shutil.copy2(sources.resolve(self.source), self.copy)
-        self.sidecars = []
-        for suffix in SIDECAR_SUFFIXES:
-            sidecar = self.source.with_name(self.source.name + suffix)
-            if sources.is_file(sidecar) and Path(sources.resolve(sidecar)).stat().st_size:
-                shutil.copy2(sources.resolve(sidecar), self.folder / sidecar.name)
-                self.sidecars.append(sidecar.name)
-        self.connection = sqlite3.connect(self.copy)
+        try:
+            reading.copy(sources.resolve(self.source), self.copy)
+            self.sidecars: list[str] = []
+            for suffix in SIDECAR_SUFFIXES:
+                sidecar = self.source.with_name(self.source.name + suffix)
+                if sources.is_file(sidecar) and Path(sources.resolve(sidecar)).stat().st_size:
+                    reading.copy(sources.resolve(sidecar), self.folder / sidecar.name)
+                    self.sidecars.append(sidecar.name)
+            self.connection = sqlite3.connect(self.copy)
+        except BaseException:
+            shutil.rmtree(self.folder, ignore_errors=True)
+            raise
         self.connection.text_factory = lambda raw: raw.decode("utf-8", "replace")
 
-    def tables(self):
+    def tables(self) -> list[tuple[str, int]]:
+        """List the tables and views with their row counts."""
         names = [
             row[0]
             for row in self.connection.execute(
                 "SELECT name FROM sqlite_master WHERE type IN ('table','view') ORDER BY name"
             )
         ]
-        result = []
+        result: list[tuple[str, int]] = []
         for name in names:
             quoted = name.replace('"', '""')
             try:
@@ -87,7 +102,8 @@ class SqliteSnapshot:
             result.append((name, count))
         return result
 
-    def rows(self, table, limit=ROW_LIMIT):
+    def rows(self, table: str, limit: int = ROW_LIMIT) -> tuple[list[str], list[tuple[Any, ...]]]:
+        """Read the column names and the rows of a table, up to a limit."""
         quoted = table.replace('"', '""')
         cursor = self.connection.execute(f'SELECT * FROM "{quoted}" LIMIT {int(limit)}')
         columns = [item[0] for item in cursor.description]
@@ -96,7 +112,8 @@ class SqliteSnapshot:
             for row in cursor.fetchall()
         ]
 
-    def close(self):
+    def close(self) -> None:
+        """Close the copy and delete the temporary folder."""
         try:
             self.connection.close()
         finally:

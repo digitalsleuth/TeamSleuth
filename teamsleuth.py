@@ -1,3 +1,6 @@
+#!/usr/bin/env python3
+"""Starts the TeamSleuth graphical interface."""
+
 import multiprocessing
 import sys
 
