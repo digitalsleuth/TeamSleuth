@@ -1,30 +1,43 @@
+"""Reads Chromium IndexedDB folders into raw records, with each stored version and its state."""
+
 import contextlib
 import enum
 import io
 import json
 import math
+import os
+import platform
 import re
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, fields, is_dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
+import snappy
+from dfindexeddb import errors as leveldb_errors
 from dfindexeddb.indexeddb import types as idb_types
 from dfindexeddb.indexeddb.chromium import blink, record as chrome, v8
 from dfindexeddb.leveldb import record as leveldb_record
+from dfindexeddb.leveldb import utils as leveldb_utils
+from dfindexeddb.version import __version__ as DECODER_VERSION
 
-from teamsleuth import log
+from teamsleuth import blinkobjects, checked, log, reading  # noqa: F401 (blinkobjects adds to the library on import)
+from teamsleuth.aliases import Cancel, Progress, Row
 from teamsleuth.util import norm_path, read_varint
 
-# dfindexeddb 20260210 rejects V8 serialization format > 15; recent WebView2 writes 16
 V8_MAX_VERSION = 16
 V8_VERIFIED_VERSION = 15
 v8.ValueDeserializer.LATEST_VERSION = V8_MAX_VERSION
+SPARSE_ARRAY_LIMIT = 5_000_000
 
 CURRENT = "current"
 HISTORICAL = "historical"
 DELETED = "deleted"
 TOMBSTONE = "tombstone"
-STATES = (CURRENT, HISTORICAL, DELETED, TOMBSTONE)
+UNVERIFIED = "unverified"
+RECOVERED = "recovered"
+STATES = (CURRENT, HISTORICAL, DELETED, TOMBSTONE, RECOVERED, UNVERIFIED)
 ORIGIN_RE = re.compile(r"^(?P<scheme>[a-z]+)_(?P<host>.+?)_(?P<port>\d+)(?:@\d+)?$")
 SSV_TAG = 0xFF
 SSV_TRAILER_TAG = 0xFE
@@ -34,6 +47,85 @@ DELETED_KIND = "DELETED"
 BLOB_SEQ_TOLERANCE = 16
 RAW_PREVIEW_BYTES = 96
 LEVELDB_SUFFIXES = (".log", ".ldb")
+APPLE_DOUBLE = "._"
+FIREFOX_SUFFIX = ".sqlite"
+SAFARI_NAME = "IndexedDB.sqlite3"
+SQLITE_NAME_RE = re.compile(r"^[A-Z2-7]{52}$")
+BLOBS_SUFFIX = ".blobs"
+LOG_PAGE_FLAG = "from-log-page"
+PARTS_FLAG = "log-page-parts-unproven"
+UNUSED_FLAG = "from-unused-space"
+REBUILT_FLAG = "start-rebuilt"
+OVERLAP_FLAG = "another-record-inside"
+REUSED_FILE_FLAG = "value-file-may-be-reused"
+STITCHED_STATE = "unverified, may be stitched"
+STITCHED_NOTE = "it may be stitched together from unrelated data, because the further pages it continues on, or a part of it that other data seems to have been written over, could not be proven to be its own: do not rely on it without other support"
+TESTED_DECODER = "20260210"
+DECODER_KEY = "Decoder library"
+SNAPPY_VALUE_HEADER = b"\xff\x11\x02"
+DECODER_USED = f"dfindexeddb {DECODER_VERSION} (Python {platform.python_version()})"
+DAMAGED_FLAG = "damaged-file"
+RECORD_PREFIX = "OBJECT_STORE_DATA"
+LOST_RECORDS = "lost_records"
+CHECKSUM_FLAG = "failed-checksum"
+DELETE_MARKER_FLAG = "deletion-marker"
+NAME_FLAG = "name-from-failed-data"
+BLOB_LINK_FLAG = "blob-link-from-failed-data"
+BORROWED_FLAGS = (NAME_FLAG, BLOB_LINK_FLAG)
+STOPPED_NOTE = "{name}: not read in full: {count} records read ({error})"
+STOPPED_RE = re.compile(r"^(?P<name>.+?): (?:stopped after|not read in full:) (?P<count>\d+) records(?: read)? \((?P<error>.*)\)$", re.S)
+MANIFEST_NOTE = "MANIFEST not usable: "
+THREAD_DATABASE_PREFIX = "Teams:replychain-manager:"
+THREAD_STORES = ("replychains", "replychains-2")
+CHECK_EVERY = 4096
+
+
+def _bounded_sparse_array(deserializer: Any, read: Callable[[Any], Any] = v8.ValueDeserializer.ReadSparseJSArray) -> Any:
+    """Read a sparse array unless it claims an absurd number of items."""
+    start = deserializer.decoder.stream.tell()
+    length = deserializer.decoder.DecodeUint32Varint()[1]
+    deserializer.decoder.stream.seek(start)
+    if length > SPARSE_ARRAY_LIMIT:
+        raise ValueError(f"a sparse array claims {length:,} items")
+    return read(deserializer)
+
+
+v8.ValueDeserializer.ReadSparseJSArray = _bounded_sparse_array
+
+
+def _key_string(buffer: bytes) -> str:
+    """Decode a UTF-16 big-endian key string."""
+    return buffer.decode("utf-16-be", "surrogatepass").encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _string_to_end(decoder: Any) -> tuple[int, str]:
+    """Read a key string that runs to the end of the key."""
+    offset = decoder.stream.tell()
+    buffer = decoder.stream.read()
+    if len(buffer) % 2:
+        raise leveldb_errors.DecoderError(f"Odd number of bytes encountered at offset {offset}")
+    return offset, _key_string(buffer)
+
+
+def _string_with_length(decoder: Any, encoding: str = "utf-16-be") -> tuple[int, str]:
+    """Read a key string that starts with its length."""
+    offset, length = decoder.DecodeUint64Varint()
+    buffer = decoder.ReadBytes(length * 2)[1]
+    return offset, _key_string(buffer) if encoding == "utf-16-be" else buffer.decode(encoding)
+
+
+leveldb_utils.LevelDBDecoder.DecodeString = _string_to_end
+leveldb_utils.LevelDBDecoder.DecodeStringWithLength = _string_with_length
+
+
+class _AnyDate(datetime):
+    @classmethod
+    def utcfromtimestamp(cls, seconds: float) -> Any:
+        """Accept times that the standard datetime refuses."""
+        return datetime(1970, 1, 1) + timedelta(seconds=seconds)
+
+
+chrome.datetime = _AnyDate
 
 
 class Cancelled(Exception):
@@ -46,7 +138,8 @@ class Version:
     offset: int
     kind: str
     value: bytes
-    files: list = field(default_factory=list)
+    files: list[str] = field(default_factory=list)
+    unverified: bool = False
 
 
 @dataclass
@@ -54,7 +147,7 @@ class IdbDatabase:
     id: int
     name: str
     origin: str
-    stores: dict = field(default_factory=dict)
+    stores: dict[int, str] = field(default_factory=dict)
     deleted: bool = False
 
 
@@ -66,15 +159,15 @@ class IdbRecord:
     database_id: int
     store: str
     store_id: int
-    key: object
+    key: Any
     key_text: str
-    value: object
+    value: Any
     state: str
     seq: int
     offset: int
-    files: list
-    flags: list = field(default_factory=list)
-    blobs: list = field(default_factory=list)
+    files: list[str]
+    flags: list[str] = field(default_factory=list)
+    blobs: list[Row] = field(default_factory=list)
     error: str = ""
     raw_preview: str = ""
     idb_version: int = 0
@@ -86,31 +179,36 @@ class IdbRecord:
 class IdbDump:
     path: str
     origin: str
-    databases: dict = field(default_factory=dict)
-    records: list = field(default_factory=list)
-    messages: list = field(default_factory=list)
-    stats: dict = field(default_factory=dict)
-    files: list = field(default_factory=list)
-    active_files: list = field(default_factory=list)
+    databases: dict[int, IdbDatabase] = field(default_factory=dict)
+    records: list[IdbRecord] = field(default_factory=list)
+    messages: list[str] = field(default_factory=list)
+    stats: dict[str, Any] = field(default_factory=dict)
+    files: list[tuple[str, int]] = field(default_factory=list)
+    active_files: list[str] = field(default_factory=list)
     blob_dir: str = ""
-    blob_files: list = field(default_factory=list)
+    blob_files: list[Row] = field(default_factory=list)
     kind: str = "indexeddb"
+    thread_leftovers: list[Row] = field(default_factory=list)
+    linked: dict[str, Any] = field(default_factory=dict)
 
 
 class _Undefined:
-    def __reduce__(self):
+    def __reduce__(self) -> str:
+        """Pickle as the single UNDEFINED value."""
         return "UNDEFINED"
 
 
 UNDEFINED = _Undefined()
 
 
-def to_plain(value):
+def to_plain(value: Any) -> Any:
+    """Turn a decoded value into plain Python data."""
     result = _plain(value)
     return None if result is UNDEFINED else result
 
 
-def _plain(value):
+def _plain(value: Any) -> Any:
+    """Turn one decoded value into plain data, keeping UNDEFINED as a marker."""
     if isinstance(value, idb_types.Undefined):
         return UNDEFINED
     if value is None or isinstance(value, idb_types.Null):
@@ -148,7 +246,8 @@ def _plain(value):
     return str(value)
 
 
-def _plain_array(array):
+def _plain_array(array: Any) -> Any:
+    """Turn a JavaScript array, with any extra properties, into a list or a dictionary."""
     items = [_plain(item) for item in array.values]
     props = {str(key): _plain(item) for key, item in array.properties.items()}
     props = {key: item for key, item in props.items() if item is not UNDEFINED}
@@ -162,8 +261,14 @@ def _plain_array(array):
     }
 
 
-def ssv_versions(buffer, skip_idb_version=True):
+def ssv_versions(buffer: bytes, skip_idb_version: bool = True) -> tuple[int | None, int | None]:
+    """Read the Blink and V8 format versions from the start of a stored value."""
     index = read_varint(buffer, 0)[1] if skip_idb_version else 0
+    if buffer[index : index + len(SNAPPY_VALUE_HEADER)] == SNAPPY_VALUE_HEADER:
+        try:
+            return ssv_versions(snappy.decompress(bytes(buffer[index + len(SNAPPY_VALUE_HEADER) :])), skip_idb_version=False)
+        except Exception:
+            return None, None
     if index >= len(buffer) or buffer[index] != SSV_TAG:
         return None, None
     blink_version, index = read_varint(buffer, index + 1)
@@ -180,7 +285,8 @@ def ssv_versions(buffer, skip_idb_version=True):
     return blink_version, None
 
 
-def origin_from_name(name):
+def origin_from_name(name: str | None) -> str:
+    """Turn a folder-style origin name into a web address."""
     match = ORIGIN_RE.match(name or "")
     if not match:
         return name or ""
@@ -189,59 +295,127 @@ def origin_from_name(name):
     return f"{match.group('scheme')}://{match.group('host')}{suffix}"
 
 
-def key_text(value):
+def key_text(value: Any) -> str:
+    """Show a record key as text."""
     if isinstance(value, str):
         return value
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
-def check_cancel(cancel):
+def from_firefox(files: Iterable[str]) -> bool:
+    """Tell whether the file names are those of a Firefox database."""
+    return any(name.removesuffix("-wal").endswith(FIREFOX_SUFFIX) for name in files)
+
+
+def from_safari(files: Iterable[str]) -> bool:
+    """Tell whether the file names are those of a Safari database."""
+    return any(name.removesuffix("-wal").endswith(SAFARI_NAME) for name in files)
+
+
+def from_sqlite(files: Iterable[str]) -> bool:
+    """Tell whether the file names are those of Chromium's SQLite storage."""
+    return any(SQLITE_NAME_RE.match(name.removesuffix("-wal")) for name in files)
+
+
+def stitched(item: Any) -> bool:
+    """Tell whether a record, or the row built from it, may be stitched together."""
+    if isinstance(item, dict):
+        return stitched(item.get("rec") or item.get("row"))
+    return PARTS_FLAG in getattr(item, "flags", ())
+
+
+def shown_state(item: Any) -> str:
+    """Give the state to show for a record or row."""
+    if stitched(item):
+        return STITCHED_STATE
+    return item.get("state", "") if isinstance(item, dict) else item.state
+
+
+def check_cancel(cancel: Cancel | None) -> None:
+    """Raise Cancelled if the user asked to stop."""
     if cancel and cancel():
         raise Cancelled()
 
 
-def collect_versions(folder, dump, progress, cancel):
-    groups = {}
+def read_file(path: Path, cancel: Cancel | None) -> tuple[list[Any], list[Any], str]:
+    """Read one LevelDB file; give the sound and doubtful records and any failure."""
+    try:
+        return checked.read(path, lambda: check_cancel(cancel))
+    except Cancelled:
+        raise
+    except Exception as error:
+        return [], [], f"{type(error).__name__}: {error}"
+
+
+def collect_versions(folder: Path, dump: IdbDump, progress: Progress | None, cancel: Cancel | None) -> tuple[dict[Any, dict[Any, Version]], set[str]]:
+    """Read every file of the folder and group the stored versions by key."""
+    groups: dict[Any, dict[Any, Version]] = {}
+    damaged: set[str] = set()
     files = sorted(
-        (item for item in folder.iterdir() if item.suffix in LEVELDB_SUFFIXES),
+        (item for item in folder.iterdir() if item.suffix in LEVELDB_SUFFIXES and not item.name.startswith(APPLE_DOUBLE)),
         key=lambda item: item.name,
     )
     for number, path in enumerate(files, 1):
         check_cancel(cancel)
         if progress:
             progress(f"Reading {path.name}", number, len(files))
-        count = 0
-        try:
-            for item in leveldb_record.LevelDBRecord.FromFile(path):
-                raw = item.record
-                bucket = groups.setdefault(raw.key, {})
-                signature = (raw.sequence_number, raw.record_type.name, raw.value)
-                existing = bucket.get(signature)
-                if existing is None:
-                    bucket[signature] = Version(
-                        raw.sequence_number,
-                        raw.offset,
-                        raw.record_type.name,
-                        raw.value,
-                        [path.name],
-                    )
-                elif path.name not in existing.files:
-                    existing.files.append(path.name)
-                count += 1
-        except Exception as error:
-            dump.messages.append(
-                f"{path.name}: stopped after {count} records ({type(error).__name__}: {error})"
-            )
-            log.warning("%s: stopped after %s records (%s: %s)", path, count, type(error).__name__, error)
+        found, doubtful, failure = read_file(path, cancel)
+        for raw, unverified in (*((item, False) for item in found), *((item, True) for item in doubtful)):
+            bucket = groups.setdefault(raw.key, {})
+            signature = (raw.sequence_number, raw.record_type.name, raw.value)
+            existing = bucket.get(signature)
+            if existing is None:
+                bucket[signature] = Version(
+                    raw.sequence_number,
+                    raw.offset,
+                    raw.record_type.name,
+                    raw.value,
+                    [path.name],
+                    unverified,
+                )
+                continue
+            if existing.unverified and not unverified:
+                existing.unverified, existing.offset = False, raw.offset
+            if path.name not in existing.files:
+                existing.files.append(path.name)
+        count = len(found) + len(doubtful)
+        if failure:
+            damaged.add(path.name)
+            dump.messages.append(STOPPED_NOTE.format(name=path.name, count=count, error=failure))
+            log.warning("%s: %s record(s) read (%s)", path, count, failure)
         dump.stats[path.name] = count
-    return groups
+    return groups, damaged
 
 
-def read_manifest(folder, dump):
+def split_versions(bucket: dict[Any, Version]) -> tuple[list[Version], list[Version]]:
+    """Split a key's versions into sound and unverified ones, oldest first."""
+    ordered = sorted(bucket.values(), key=lambda item: (item.seq, item.offset))
+    return [item for item in ordered if not item.unverified], [item for item in ordered if item.unverified]
+
+
+def listed_versions(sound: list[Version], unverified: list[Version]) -> list[tuple[Version, str]]:
+    """Pair every version with its state."""
+    return [*zip(sound, version_states(sound) if sound else ()), *((item, UNVERIFIED) for item in unverified)]
+
+
+def storage_flags(item: Version, state: str, active: set[str], damaged: set[str]) -> list[str]:
+    """Flag a version that came from an orphaned, damaged or unverified file."""
+    flags = ["orphaned-file"] if active and not any(name in active for name in item.files) else []
+    if state == UNVERIFIED:
+        return flags + [CHECKSUM_FLAG] + ([DELETE_MARKER_FLAG] if item.kind == DELETED_KIND else [])
+    return flags + ([DAMAGED_FLAG] if damaged.issuperset(item.files) else [])
+
+
+def read_manifest(folder: Path, dump: IdbDump) -> set[str]:
+    """Read the MANIFEST and give the names of the files it still uses."""
     try:
-        latest = leveldb_record.FolderReader(folder).GetLatestVersion()
+        reader = leveldb_record.FolderReader(folder)
+        problems = checked.manifest_problems(reader.GetCurrentManifestPath())
+        if problems:
+            raise ValueError(f"checksum and structure check: {problems}")
+        latest = reader.GetLatestVersion()
     except Exception as error:
-        dump.messages.append(f"MANIFEST not usable: {error}")
+        dump.messages.append(f"{MANIFEST_NOTE}{error}")
         log.warning("%s: the MANIFEST is not usable (%s); every file is read and none is flagged as orphaned", folder, error)
         return set()
     active = {name for level in latest.active_files.values() for name in level}
@@ -251,13 +425,14 @@ def read_manifest(folder, dump):
     return active
 
 
-def version_states(ordered):
+def version_states(ordered: list[Version]) -> list[str]:
+    """Give the state of each version of a key, oldest first."""
     last_value = max(
         (index for index, item in enumerate(ordered) if item.kind != DELETED_KIND),
         default=-1,
     )
     final_deleted = ordered[-1].kind == DELETED_KIND
-    states = []
+    states: list[str] = []
     for index, item in enumerate(ordered):
         if item.kind == DELETED_KIND:
             states.append(TOMBSTONE)
@@ -270,11 +445,13 @@ def version_states(ordered):
     return states
 
 
-def _blob_path(blob_dir, database_id, number):
+def _blob_path(blob_dir: Path, database_id: int, number: int) -> Path:
+    """Give the path of a blob file in the blob folder."""
     return blob_dir / f"{database_id:x}" / f"{(number & 0xFF00) >> 8:02x}" / f"{number:x}"
 
 
-def _nearest(versions, seq):
+def _nearest(versions: list[Version], seq: int) -> Version | None:
+    """Pick the version of a blob entry that was written closest to a record's sequence number."""
     candidates = [item for item in versions if item.kind != DELETED_KIND]
     if not candidates:
         return None
@@ -283,7 +460,8 @@ def _nearest(versions, seq):
     return min(pool, key=lambda item: abs(item.seq - seq))
 
 
-def _blob_refs(entry_key, version, seq, blob_dir, database_id):
+def _blob_refs(entry_key: Any, version: list[Version] | None, seq: int, blob_dir: Path | None, database_id: int) -> list[Row]:
+    """List the blobs that a record points to."""
     nearest = _nearest(version, seq) if version else None
     if nearest is None:
         return []
@@ -292,7 +470,7 @@ def _blob_refs(entry_key, version, seq, blob_dir, database_id):
     except Exception as failure:
         log.skipped("IndexedDB blob reference not read", f"{type(failure).__name__}: {failure}")
         return []
-    refs = []
+    refs: list[Row] = []
     for entry in external.entries:
         number = entry.blob_number
         path = _blob_path(blob_dir, database_id, number) if number is not None and blob_dir else None
@@ -310,36 +488,161 @@ def _blob_refs(entry_key, version, seq, blob_dir, database_id):
     return refs
 
 
-def _decode_version(key, version, blob_versions, entry_key, blob_dir, database_id):
-    flags = []
-    blobs = []
+def _flag_format(record: IdbRecord, buffer: bytes, skip_idb_version: bool = True) -> None:
+    """Flag a record whose V8 format is newer than the ones checked."""
+    v8_version = ssv_versions(buffer, skip_idb_version)[1]
+    if v8_version and v8_version > V8_VERIFIED_VERSION:
+        record.flags.append(f"v8-format-{v8_version}")
+
+
+def _decode_version(record: IdbRecord, key: Any, version: Version, blob_versions: list[Version] | None, entry_key: Any, blob_dir: Path | None, database_id: int) -> tuple[Any, int]:
+    """Decode one stored version; give its value and IndexedDB version."""
+    _flag_format(record, version.value)
     parsed = key.ParseValue(version.value)
     if parsed is None:
-        return None, 0, flags, blobs
-    blink_version, v8_version = ssv_versions(version.value)
-    if v8_version and v8_version > V8_VERIFIED_VERSION:
-        flags.append(f"v8-format-{v8_version}")
+        return None, 0
     if parsed.blob_size is None:
         if entry_key is not None and blob_versions:
-            blobs = _blob_refs(entry_key, blob_versions, version.seq, blob_dir, database_id)
-        return to_plain(parsed.value), parsed.version, flags, blobs
-    flags.append("blob-wrapped")
-    blobs = _blob_refs(entry_key, blob_versions, version.seq, blob_dir, database_id) if entry_key else []
-    wrapper = next((item for item in blobs if item["exists"]), None)
-    if wrapper is None:
-        flags.append("blob-missing")
-        raise FileNotFoundError(
-            "value is stored in an external blob file that is not present"
-            + (f" ({blobs[0]['path']})" if blobs else "")
+            record.blobs = _blob_refs(entry_key, blob_versions, version.seq, blob_dir, database_id)
+        return to_plain(parsed.value), parsed.version
+    record.blobs = _blob_refs(entry_key, blob_versions, version.seq, blob_dir, database_id) if entry_key else []
+    return decode_wrapped(record, parsed.blob_offset), parsed.version
+
+
+def decode_wrapped(record: IdbRecord, position: int, locate: Callable[[str], Any] = str) -> Any:
+    """Decode a value that is stored in an external blob file."""
+    record.flags.append("blob-wrapped")
+    wrapper = record.blobs[position] if position < len(record.blobs) else None
+    if wrapper is None or not wrapper["exists"]:
+        record.flags.append("blob-missing")
+        raise FileNotFoundError("value is stored in an external blob file that is not present" + (f" ({wrapper['path']})" if wrapper else ""))
+    data = reading.read_bytes(locate(wrapper["path"]))
+    if not data:
+        raise ValueError(
+            "the external blob file is empty (0 bytes)"
+            + (f", although the database records {wrapper['size']:,} bytes for it" if wrapper["size"] else "")
+            + f" ({wrapper['path']})"
         )
-    data = Path(wrapper["path"]).read_bytes()
-    wrapped_blink, wrapped_v8 = ssv_versions(data, skip_idb_version=False)
-    if wrapped_v8 and wrapped_v8 > V8_VERIFIED_VERSION:
-        flags.append(f"v8-format-{wrapped_v8}")
-    return to_plain(blink.V8ScriptValueDecoder.FromBytes(data)), parsed.version, flags, blobs
+    _flag_format(record, data, skip_idb_version=False)
+    return to_plain(blink.V8ScriptValueDecoder.FromBytes(data))
 
 
-def load_indexeddb(folder, progress=None, cancel=None):
+def recorded_blobs(blob_keys: dict[Any, Any]) -> Iterator[tuple[int, int, int]]:
+    """Give the database, number and size of every blob that the database records."""
+    for (database_id, _, _), (key, ordered) in blob_keys.items():
+        live = [version for version in ordered if version.kind != DELETED_KIND]
+        if not live:
+            continue
+        try:
+            entries = key.ParseValue(live[-1].value).entries
+        except Exception:
+            continue
+        for entry in entries:
+            if entry.blob_number is not None and entry.size is not None:
+                yield database_id, entry.blob_number, entry.size
+
+
+def matching_blob_dir(folder: Path, blob_keys: dict[Any, Any]) -> tuple[Path, int, int] | None:
+    """Find a neighbouring folder whose files match the recorded blobs by number and size."""
+    wanted = list(recorded_blobs(blob_keys))
+    if not wanted:
+        return None
+    scores: dict[Path, int] = {}
+    try:
+        siblings = list(folder.parent.iterdir())
+    except OSError:
+        return None
+    for sibling in siblings:
+        claimed = sibling.name.endswith(".blob") and os.path.isdir(sibling.with_name(f"{sibling.name.removesuffix('.blob')}.leveldb"))
+        if claimed or sibling == folder or not os.path.isdir(sibling):
+            continue
+        sizes = [(os.path.getsize(path), size) for database_id, number, size in wanted if os.path.isfile(path := _blob_path(sibling, database_id, number))]
+        if sizes and all(actual == recorded for actual, recorded in sizes):
+            scores[sibling] = len(sizes)
+    best = [sibling for sibling, score in scores.items() if score == max(scores.values())]
+    return (best[0], scores[best[0]], len(wanted)) if len(best) == 1 else None
+
+
+def _key_path(found: tuple[Any, list[Version]] | None) -> Any:
+    """Read the key path that an index description holds."""
+    if not found:
+        return None
+    key, ordered = found
+    for version in reversed(ordered):
+        if version.kind != DELETED_KIND:
+            try:
+                return to_plain(key.ParseValue(version.value))["value"]
+            except Exception as failure:
+                log.skipped("IndexedDB index description not read", f"{type(failure).__name__}: {failure}")
+    return None
+
+
+def thread_leftovers(dump: IdbDump, index_entries: dict[Any, Any], index_paths: dict[Any, Any], data_keys: dict[Any, Any], active: set[str], damaged: set[str], cancel: Cancel | None) -> list[Row]:
+    """Find threads that only the indexes still name, because their records are gone."""
+    threads: dict[Any, Row] = {}
+    number = 0
+    for (database_id, store_id), entries in sorted(index_entries.items()):
+        database = dump.databases.get(database_id)
+        if database is None or not database.name.startswith(THREAD_DATABASE_PREFIX) or database.stores.get(store_id) not in THREAD_STORES:
+            continue
+        stored: set[str] = set()
+        marked: set[str] = set()
+        for key, sound, _ in data_keys.get((database_id, store_id), []):
+            if sound:
+                (stored if any(item.kind != DELETED_KIND for item in sound) else marked).add(key_text(to_plain(key.encoded_user_key.value)))
+        for key, sound, unverified in entries:
+            number += 1
+            if number % CHECK_EVERY == 0:
+                check_cancel(cancel)
+            described: Any = index_paths.get((database_id, store_id, key.key_prefix.index_id))
+            path, doubtful_path = _key_path(described), bool(described) and all(item.unverified for item in described[1])
+            for version in (*sound, *unverified):
+                if version.kind == DELETED_KIND:
+                    continue
+                try:
+                    primary = to_plain(key.ParseValue(version.value)[1].value)
+                    value = to_plain(key.encoded_user_key.value)
+                except Exception as failure:
+                    log.skipped("IndexedDB index entry not read", f"{database.name} / {database.stores[store_id]}: {type(failure).__name__}: {failure}")
+                    continue
+                text = key_text(primary)
+                if text in stored or not (isinstance(primary, list) and len(primary) == 2):
+                    continue
+                threads.setdefault(
+                    (database_id, store_id, text),
+                    {
+                        "database": database.name,
+                        "store": database.stores[store_id],
+                        "conversation_id": str(primary[0]),
+                        "thread_id": str(primary[1]),
+                        "marker": text in marked,
+                        "entries": [],
+                    },
+                )["entries"].append(
+                    {
+                        "path": path or f"index #{key.key_prefix.index_id}",
+                        "value": value,
+                        "seq": version.seq,
+                        "files": list(version.files),
+                        "removed": bool(sound) and sound[-1].kind == DELETED_KIND,
+                        "obsolete": bool(active) and not any(name in active for name in version.files),
+                        "damaged": not version.unverified and damaged.issuperset(version.files),
+                        "unverified": version.unverified or doubtful_path,
+                    }
+                )
+    return list(threads.values())
+
+
+def _is_record_key(raw_key: bytes) -> bool:
+    """Tell whether a raw key is that of a stored record."""
+    try:
+        return chrome.KeyPrefix.FromBytes(raw_key).GetKeyPrefixType().name == RECORD_PREFIX
+    except Exception:
+        return False
+
+
+def load_indexeddb(folder: str | Path, progress: Progress | None = None, cancel: Cancel | None = None) -> IdbDump:
+    """Read an IndexedDB folder into a dump of its databases and records."""
     folder = Path(folder)
     dump = IdbDump(path=norm_path(folder), origin="")
     blob_dir = folder.with_name(f"{folder.name.removesuffix('.leveldb')}.blob")
@@ -350,30 +653,38 @@ def load_indexeddb(folder, progress=None, cancel=None):
     stderr = io.StringIO()
     with contextlib.redirect_stderr(stderr):
         active = read_manifest(folder, dump)
-        groups = collect_versions(folder, dump, progress, cancel)
-    names, store_names, data_keys, blob_keys = {}, {}, {}, {}
-    unparsed = 0
+        groups, damaged = collect_versions(folder, dump, progress, cancel)
+    names: dict[Any, Any] = {}
+    store_names: dict[Any, Any] = {}
+    data_keys: dict[Any, Any] = {}
+    blob_keys: dict[Any, Any] = {}
+    index_entries: dict[Any, Any] = {}
+    index_paths: dict[Any, Any] = {}
+    identity: tuple[Any, ...]
+    unparsed = lost = 0
     for number, (raw_key, bucket) in enumerate(groups.items()):
-        if number % 4096 == 0:
+        if number % CHECK_EVERY == 0:
             check_cancel(cancel)
-        ordered = sorted(bucket.values(), key=lambda item: (item.seq, item.offset))
+        sound, unverified = split_versions(bucket)
+        trusted = sound or unverified
         try:
-            key = chrome.IndexedDbKey.FromBytes(raw_key, base_offset=ordered[0].offset)
+            key = chrome.IndexedDbKey.FromBytes(raw_key, base_offset=trusted[0].offset)
         except Exception as failure:
             unparsed += 1
+            lost += _is_record_key(raw_key) and any(item.kind != DELETED_KIND for item in trusted)
             log.skipped("IndexedDB key not parsed", f"{folder.name}: {type(failure).__name__}: {failure}")
             continue
         if isinstance(key, chrome.DatabaseNameKey):
-            for item in ordered:
+            for item in trusted:
                 if item.kind == DELETED_KIND:
                     continue
                 database_id = int.from_bytes(item.value, "little")
                 previous = names.get(database_id)
-                if previous is None or item.seq >= previous[3]:
-                    names[database_id] = (key.origin, key.database_name, ordered[-1].kind == DELETED_KIND, item.seq)
+                if previous is None or (bool(sound), item.seq) >= previous[3]:
+                    names[database_id] = (key.origin, key.database_name, trusted[-1].kind == DELETED_KIND, (bool(sound), item.seq))
         elif isinstance(key, chrome.ObjectStoreMetaDataKey):
             if key.metadata_type.name == "OBJECT_STORE_NAME":
-                for item in ordered:
+                for item in trusted:
                     if item.kind == DELETED_KIND:
                         continue
                     try:
@@ -382,19 +693,32 @@ def load_indexeddb(folder, progress=None, cancel=None):
                         log.skipped("IndexedDB object-store name not read", f"{folder.name}: {type(failure).__name__}: {failure}")
                         continue
                     identity = (key.key_prefix.database_id, key.object_store_id)
-                    if identity not in store_names or item.seq >= store_names[identity][1]:
-                        store_names[identity] = (name, item.seq)
+                    if identity not in store_names or (bool(sound), item.seq) >= store_names[identity][1]:
+                        store_names[identity] = (name, (bool(sound), item.seq))
         elif isinstance(key, chrome.ObjectStoreDataKey):
             identity = (key.key_prefix.database_id, key.key_prefix.object_store_id)
-            data_keys.setdefault(identity, []).append((key, ordered))
+            data_keys.setdefault(identity, []).append((key, sound, unverified))
         elif isinstance(key, chrome.BlobEntryKey):
             identity = (
                 key.key_prefix.database_id,
                 key.key_prefix.object_store_id,
                 key_text(to_plain(key.user_key.value)),
             )
-            blob_keys[identity] = (key, ordered)
-    for database_id, (origin, name, deleted, _) in names.items():
+            if sound or identity not in blob_keys:
+                blob_keys[identity] = (key, trusted)
+        elif isinstance(key, chrome.IndexDataKey):
+            index_entries.setdefault((key.key_prefix.database_id, key.key_prefix.object_store_id), []).append((key, sound, unverified))
+        elif isinstance(key, chrome.IndexMetaDataKey) and key.metadata_type.name == "KEY_PATH":
+            identity = (key.key_prefix.database_id, key.object_store_id, key.index_id)
+            if sound or identity not in index_paths:
+                index_paths[identity] = (key, trusted)
+    match =None if dump.blob_dir else matching_blob_dir(folder, blob_keys)
+    if match:
+        blob_dir, found, expected = match
+        dump.blob_dir = norm_path(blob_dir)
+        dump.messages.append(f"The folder {blob_dir.name} was used as the blob store: it matches {found:,} of {expected:,} recorded blobs by number and size")
+        log.info("%s: %s", folder, dump.messages[-1])
+    for database_id, (origin, name, deleted, _) in sorted(names.items(), key=lambda pair: not pair[1][3][0]):
         dump.databases[database_id] = IdbDatabase(database_id, name, origin_from_name(origin), deleted=deleted)
     dump.origin = next((item.origin for item in dump.databases.values() if item.origin), "")
     for (database_id, store_id), (name, _) in store_names.items():
@@ -410,7 +734,8 @@ def load_indexeddb(folder, progress=None, cancel=None):
             database_id, IdbDatabase(database_id, f"database#{database_id}", dump.origin)
         )
         store_name = database.stores.get(store_id, f"store#{store_id}")
-        for key, ordered in items:
+        borrowed_name = (database_id in names and not names[database_id][3][0]) or ((database_id, store_id) in store_names and not store_names[(database_id, store_id)][1][0])
+        for key, sound, unverified in items:
             done += 1
             if done % 2048 == 0:
                 check_cancel(cancel)
@@ -419,8 +744,8 @@ def load_indexeddb(folder, progress=None, cancel=None):
             plain_key = to_plain(key.encoded_user_key.value)
             text = key_text(plain_key)
             entry_key, blob_versions = blob_keys.get((database_id, store_id, text), (None, None))
-            states = version_states(ordered)
-            for item, state in zip(ordered, states):
+            versions = listed_versions(sound, unverified)
+            for item, state in versions:
                 record = IdbRecord(
                     source=dump.path,
                     origin=dump.origin,
@@ -435,19 +760,15 @@ def load_indexeddb(folder, progress=None, cancel=None):
                     seq=item.seq,
                     offset=item.offset,
                     files=item.files,
-                    versions=len(ordered),
+                    versions=len(versions),
                     deleted_db=database.deleted,
                 )
-                if active and not any(name in active for name in item.files):
-                    record.flags.append("orphaned-file")
+                record.flags.extend(storage_flags(item, state, active, damaged))
                 if item.kind != DELETED_KIND:
                     try:
-                        value, version, flags, blobs = _decode_version(
-                            key, item, blob_versions, entry_key, blob_dir, database_id
+                        record.value, record.idb_version = _decode_version(
+                            record, key, item, blob_versions, entry_key, blob_dir, database_id
                         )
-                        record.value, record.idb_version = value, version
-                        record.flags.extend(flags)
-                        record.blobs = blobs
                     except Exception as error:
                         counters["decode_errors"] += 1
                         record.error = f"{type(error).__name__}: {error}"
@@ -455,9 +776,15 @@ def load_indexeddb(folder, progress=None, cancel=None):
                         record.raw_preview = item.value[:RAW_PREVIEW_BYTES].hex()
                         if "blob-missing" not in record.flags:
                             record.flags.append("decode-error")
+                if state != UNVERIFIED:
+                    if borrowed_name:
+                        record.flags.append(NAME_FLAG)
+                    if record.blobs and all(version.unverified for version in blob_versions):
+                        record.flags.append(BLOB_LINK_FLAG)
                 dump.records.append(record)
                 counters["records"] += 1
-    referenced = {item["path"] for record in dump.records for item in record.blobs}
+    dump.thread_leftovers = thread_leftovers(dump, index_entries, index_paths, data_keys, active, damaged, cancel)
+    referenced ={item["path"] for record in dump.records for item in record.blobs}
     if dump.blob_dir:
         dump.blob_files = [
             {"path": norm_path(item), "size": item.stat().st_size, "referenced": norm_path(item) in referenced}
@@ -466,13 +793,16 @@ def load_indexeddb(folder, progress=None, cancel=None):
         ]
     dump.stats.update(counters)
     dump.stats["unparsed_keys"] = unparsed
+    if lost:
+        dump.stats[LOST_RECORDS] = lost
     for line in stderr.getvalue().splitlines():
         if line.startswith("Unsupported file type"):
             dump.messages.append(line)
     return dump
 
 
-def record_summary(record):
+def record_summary(record: IdbRecord) -> Row:
+    """Give the main fields of a record as a dictionary."""
     return {
         "database": record.database,
         "store": record.store,

@@ -16,11 +16,12 @@ version = {attr = "teamsleuth.__init__.__version__"}
 name = "teamsleuth"
 dynamic = ["version"]
 dependencies = [
-    "dfindexeddb",
+    "dfindexeddb>=20260210",
     "python-snappy",
+    "cramjam",
     "zstd",
     "brotli",
-    "PyQt6",
+    "PyQt6>=6.11",
 ]
 requires-python = ">=3.10"
 authors = [
@@ -58,3 +59,28 @@ extend-exclude = ["teamsleuth/_vendor"]
 [tool.ruff.lint]
 select = ["F", "E7", "E9", "B"]
 ignore = ["B905", "B008", "B007"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+exclude = ["teamsleuth/_vendor"]
+warn_no_return = false
+
+[[tool.mypy.overrides]]
+module = "teamsleuth.gui.*"
+disable_error_code = ["union-attr"]
+
+[[tool.mypy.overrides]]
+module = [
+    "teamsleuth.gui.window_cases",
+    "teamsleuth.gui.window_filters",
+    "teamsleuth.gui.window_folders",
+    "teamsleuth.gui.window_jumps",
+    "teamsleuth.gui.window_narrow",
+    "teamsleuth.gui.window_nav",
+    "teamsleuth.gui.window_pages",
+    "teamsleuth.gui.window_removal",
+    "teamsleuth.gui.window_tags",
+    "teamsleuth.gui.window_tasks",
+]
+disable_error_code = ["attr-defined"]

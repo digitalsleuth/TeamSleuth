@@ -1,11 +1,16 @@
+"""A read-only hex view of a file or of some bytes, with offsets, ASCII, searching and copying."""
+
+from __future__ import annotations
+
 import html
 import mmap
 import os
 import re
 from pathlib import Path
+from typing import Any
 
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QFont, QGuiApplication, QTextCursor
+from PyQt6.QtCore import QEvent, QPoint, Qt, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QEnterEvent, QFont, QGuiApplication, QMouseEvent, QTextCursor
 from PyQt6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -21,15 +26,16 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from teamsleuth import sources
+from teamsleuth import reading, sources
 from teamsleuth.cache import sniff_type
-from teamsleuth.util import human_size, norm_path
+from teamsleuth.gui.arrowicons import ICON_SIZE, chevron
+from teamsleuth.gui.fonts import mono_font
+from teamsleuth.util import human_size, norm_path, path_of
 
 WIDTHS = (8, 16, 32)
 DEFAULT_WIDTH = 16
 PAGE_BYTES = 1 << 20
 MIN_OFFSET_DIGITS = 8
-MONO = "Consolas"
 SNIFF_BYTES = 64
 MIRROR_ALPHA = 90
 FIND_MODES = ("Hex bytes", "Text (ASCII / UTF-8)", "Text (UTF-16 LE)")
@@ -51,15 +57,18 @@ SIGNATURES = (
 PRINTABLE = bytes(byte if 32 <= byte < 127 else 46 for byte in range(256))
 
 
-def printable(chunk):
+def printable(chunk: bytes | bytearray | memoryview) -> str:
+    """Write some bytes as text, with a dot for each byte that is not printable ASCII."""
     return bytes(chunk).translate(PRINTABLE).decode("latin-1")
 
 
-def spaced_hex(chunk):
+def spaced_hex(chunk: bytes | bytearray | memoryview) -> str:
+    """Write some bytes as upper-case hex pairs separated by spaces."""
     return bytes(chunk).hex(" ").upper()
 
 
-def detect_type(head):
+def detect_type(head: bytes) -> str:
+    """Guess the type of a file from its first bytes."""
     for magic, label in SIGNATURES:
         if head.startswith(magic):
             return label
@@ -74,49 +83,55 @@ def detect_type(head):
 class HeaderLabel(QLabel):
     clicked = pyqtSignal()
 
-    def __init__(self, text="", clickable=False):
+    def __init__(self, text: str = "", clickable: bool = False) -> None:
+        """Build a bold label that can act as a button."""
         super().__init__(text)
         self.clickable = clickable
         self.setContentsMargins(HEADER_MARGIN, HEADER_MARGIN, HEADER_MARGIN, HEADER_MARGIN)
         self._style(underline=False)
 
-    def _style(self, underline):
+    def _style(self, underline: bool) -> None:
+        """Make the font bold, and underlined if asked."""
         font = self.font()
         font.setBold(True)
         font.setUnderline(underline)
         self.setFont(font)
 
-    def mousePressEvent(self, event):
+    def mousePressEvent(self, event: QMouseEvent | None) -> None:
+        """Send the clicked signal when a clickable label is clicked."""
         if self.clickable and event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
         super().mousePressEvent(event)
 
-    def enterEvent(self, event):
+    def enterEvent(self, event: QEnterEvent | None) -> None:
+        """Underline a clickable label under the mouse."""
         if self.clickable:
             self._style(underline=True)
         super().enterEvent(event)
 
-    def leaveEvent(self, event):
+    def leaveEvent(self, event: QEvent | None) -> None:
+        """Remove the underline when the mouse leaves."""
         if self.clickable:
             self._style(underline=False)
         super().leaveEvent(event)
 
 
 class HexView(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        """Build the view with its three columns, search and navigation bar, and no file open."""
         super().__init__(parent)
-        self.handle = None
-        self.buffer = b""
+        self.handle: Any = None
+        self.buffer: bytes | mmap.mmap = b""
         self.page_data = b""
         self.path = ""
-        self.width = DEFAULT_WIDTH
+        self.width: Any = DEFAULT_WIDTH  # type: ignore[assignment, method-assign]
         self.page = 0
         self.offset_format = "hex"
         self.digits = MIN_OFFSET_DIGITS
         self.last_hit = -1
         self.syncing = False
-        font = QFont(MONO)
-        self.views = {name: self._column(name, font) for name in ("offset", "bytes", "ascii")}
+        font = mono_font()
+        self.views: dict[str, QPlainTextEdit] = {name: self._column(name, font) for name in ("offset", "bytes", "ascii")}
         self.offset_view, self.bytes_view, self.ascii_view = self.views.values()
         self.info = QLabel("Select a file")
         self.info.setWordWrap(True)
@@ -127,16 +142,22 @@ class HexView(QWidget):
         self.width_box.setCurrentIndex(WIDTHS.index(DEFAULT_WIDTH))
         self.goto = QLineEdit()
         self.goto.setPlaceholderText("Go to offset (0x… hex or decimal) ⏎")
-        self.find = QLineEdit()
+        self.find: Any = QLineEdit()  # type: ignore[method-assign, assignment]
         self.find.setPlaceholderText("Find ⏎")
         self.mode = QComboBox()
         self.mode.addItems(FIND_MODES)
-        previous, following = QPushButton("◀"), QPushButton("▶")
+        previous, following = QPushButton(), QPushButton()
         previous.setToolTip("Find previous")
         following.setToolTip("Find next")
-        self.page_previous, self.page_next = QPushButton("◀ Page"), QPushButton("Page ▶")
+        self.page_previous, self.page_next = QPushButton("Page"), QPushButton("Page")
+        self.page_previous.setToolTip("Previous page")
+        self.page_next.setToolTip("Next page")
+        self.page_next.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self.arrows = ((previous, True), (following, False), (self.page_previous, True), (self.page_next, False))
         self.page_label = QLabel()
         self.status = QLabel()
+        for label in (self.page_label, self.status):
+            label.setWordWrap(True)
         self.offset_header = HeaderLabel(clickable=True)
         self.offset_header.setCursor(Qt.CursorShape.PointingHandCursor)
         self.offset_header.setToolTip("Click to toggle between hexadecimal and decimal offsets")
@@ -185,8 +206,22 @@ class HexView(QWidget):
         self.page_next.clicked.connect(lambda: self._change_page(1))
         self._refresh_header()
         self._sizes()
+        self._draw_arrows()
 
-    def _column(self, name, font):
+    def _draw_arrows(self) -> None:
+        """Draw the arrows of the find and page buttons in the colours of the palette."""
+        for button, left in self.arrows:
+            button.setIcon(chevron(left, self.palette()))
+            button.setIconSize(ICON_SIZE)
+
+    def changeEvent(self, event: QEvent | None) -> None:
+        """Draw the arrows again when the palette changes."""
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.PaletteChange and hasattr(self, "arrows"):
+            self._draw_arrows()
+
+    def _column(self, name: str, font: QFont) -> QPlainTextEdit:
+        """Build one read-only column of the view."""
         view = QPlainTextEdit()
         view.setReadOnly(True)
         view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
@@ -199,7 +234,8 @@ class HexView(QWidget):
         view.selectionChanged.connect(lambda name=name: self._selection_changed(name))
         return view
 
-    def _sizes(self):
+    def _sizes(self) -> None:
+        """Size the columns to fit their text."""
         char = self.bytes_view.fontMetrics().horizontalAdvance("0")
         scroll = self.bytes_view.verticalScrollBar().sizeHint().width()
         widths = (char * (self.digits + 2) + 12, char * (self.width * 3) + 12 + scroll, char * (self.width + 2) + 12)
@@ -207,33 +243,37 @@ class HexView(QWidget):
             group.setMinimumWidth(width)
         self.splitter.setSizes(list(widths))
 
-    def _refresh_header(self):
+    def _refresh_header(self) -> None:
+        """Write the titles of the offset column and of the byte positions."""
         self.offset_header.setText("Offset (h)" if self.offset_format == "hex" else "Offset (d)")
         spec = "02X" if self.offset_format == "hex" else "02d"
         self.bytes_header.setText(" ".join(f"{index:{spec}}" for index in range(self.width)))
 
-    def _offset_lines(self, start, count):
+    def _offset_lines(self, start: int, count: int) -> str:
+        """Write the offsets of some rows, one per line."""
         spec = f"0{self.digits}X" if self.offset_format == "hex" else f"0{self.digits}d"
         return "\n".join(f"{start + row * self.width:{spec}}" for row in range(count))
 
-    def open(self, path):
+    def open(self, path: str | Path) -> None:
+        """Show a file, read-only."""
         self.release()
         self.path = norm_path(path)
         real = sources.resolve(self.path)
         size = os.path.getsize(real)
-        self.handle = open(real, "rb")
+        self.handle = reading.open_binary(real)
         self.buffer = mmap.mmap(self.handle.fileno(), 0, access=mmap.ACCESS_READ) if size else b""
         self.digits = max(MIN_OFFSET_DIGITS, len(f"{size:X}") if self.offset_format == "hex" else len(str(size)))
         self.last_hit = -1
         self.info.setText(
-            f"<b>{Path(self.path).name}</b> — {size:,} bytes ({human_size(size)}) — type guess: "
+            f"<b>{path_of(self.path).name}</b> — {size:,} bytes ({human_size(size)}) — type guess: "
             f"<b>{detect_type(bytes(self.buffer[:SNIFF_BYTES]))}</b><br><span>{self.path} — read-only view; the file is not modified.</span>"
         )
         self._sizes()
         self._load_page(0)
         self.status.setText("Drag to select any bytes in any column, then Ctrl+C, or right-click for more copy options.")
 
-    def open_bytes(self, data, title, note=""):
+    def open_bytes(self, data: bytes | bytearray | memoryview, title: str, note: str = "") -> None:
+        """Show some bytes with a title and a note."""
         self.release()
         self.path = ""
         self.buffer = bytes(data)
@@ -248,7 +288,8 @@ class HexView(QWidget):
         self._load_page(0)
         self.status.setText("Drag to select any bytes in any column, then Ctrl+C, or right-click for more copy options.")
 
-    def release(self):
+    def release(self) -> None:
+        """Close what is shown and clear the columns."""
         buffer = self.buffer
         self.buffer = b""
         self.page_data = b""
@@ -261,10 +302,12 @@ class HexView(QWidget):
             self.handle = None
 
     @property
-    def page_count(self):
+    def page_count(self) -> int:
+        """Give the number of pages the data fills."""
         return max(1, -(-len(self.buffer) // PAGE_BYTES))
 
-    def _load_page(self, page, scroll=0):
+    def _load_page(self, page: int, scroll: int = 0) -> None:
+        """Show a page of the data."""
         self.page = min(max(page, 0), self.page_count - 1)
         start = self.page * PAGE_BYTES
         data = bytes(self.buffer[start : start + PAGE_BYTES])
@@ -280,13 +323,16 @@ class HexView(QWidget):
         self.page_previous.setVisible(self.page_count > 1)
         self.page_next.setVisible(self.page_count > 1)
 
-    def _fmt(self, offset):
+    def _fmt(self, offset: int) -> str:
+        """Write an offset in the chosen base."""
         return f"0x{offset:X}" if self.offset_format == "hex" else f"{offset:,}"
 
-    def _change_page(self, step):
+    def _change_page(self, step: int) -> None:
+        """Go to the page a number of pages away."""
         self._load_page(self.page + step)
 
-    def _toggle_offsets(self):
+    def _toggle_offsets(self) -> None:
+        """Switch the offsets between hexadecimal and decimal."""
         self.offset_format = "decimal" if self.offset_format == "hex" else "hex"
         size = len(self.buffer)
         self.digits = max(MIN_OFFSET_DIGITS, len(f"{size:X}") if self.offset_format == "hex" else len(str(size)))
@@ -298,12 +344,14 @@ class HexView(QWidget):
         self._load_labels()
         self._selection_changed("bytes")
 
-    def _load_labels(self):
+    def _load_labels(self) -> None:
+        """Write the label that says which page and offsets are shown."""
         start = self.page * PAGE_BYTES
         shown = f"offsets {self._fmt(start)} – {self._fmt(start + max(len(self.page_data) - 1, 0))}"
         self.page_label.setText(f"Page {self.page + 1} of {self.page_count} — {shown}" if self.page_count > 1 else shown)
 
-    def _width(self, index):
+    def _width(self, index: int) -> None:
+        """Change the number of bytes in a row, keeping the same place in view."""
         if not len(self.buffer):
             return
         scroll_offset = self.bytes_view.verticalScrollBar().value() * self.width
@@ -312,10 +360,12 @@ class HexView(QWidget):
         self._sizes()
         self._load_page(self.page, scroll_offset // self.width)
 
-    def _row_length(self, name):
+    def _row_length(self, name: str) -> int:
+        """Give the number of characters in a row of a column."""
         return {"bytes": self.width * 3 - 1, "ascii": self.width, "offset": self.digits}[name]
 
-    def _byte_at(self, name, position, is_start):
+    def _byte_at(self, name: str, position: int, is_start: bool) -> int:
+        """Give the index in the page of the byte at a text position of a column."""
         row, column = divmod(position, self._row_length(name) + 1)
         if name == "offset":
             return row * self.width + (0 if is_start else self.width - 1)
@@ -325,7 +375,8 @@ class HexView(QWidget):
             return row * self.width + min(column // 3, self.width - 1)
         return row * self.width + min(column, self.width - 1)
 
-    def _position(self, name, byte, is_end):
+    def _position(self, name: str, byte: int, is_end: bool) -> int:
+        """Give the text position in a column of a byte of the page."""
         row, column = divmod(byte, self.width)
         base = row * (self._row_length(name) + 1)
         if name == "offset":
@@ -334,7 +385,8 @@ class HexView(QWidget):
             return base + column * 3 + (2 if is_end else 0)
         return base + column + (1 if is_end else 0)
 
-    def _page_range(self, name):
+    def _page_range(self, name: str) -> tuple[int, int] | None:
+        """Give the first and last byte of the page selected in a column, or None."""
         cursor = self.views[name].textCursor()
         if not cursor.hasSelection() or not self.page_data:
             return None
@@ -344,7 +396,8 @@ class HexView(QWidget):
         first, last = min(first, top), min(max(last, first), top)
         return first, last
 
-    def selection_range(self):
+    def selection_range(self) -> tuple[int, int] | None:
+        """Give the start and end offsets of the selected bytes in the whole data, or None."""
         order = [name for name, view in self.views.items() if view.hasFocus()] + list(self.views)
         for name in order:
             found = self._page_range(name)
@@ -353,7 +406,8 @@ class HexView(QWidget):
                 return base + found[0], base + found[1] + 1
         return None
 
-    def _extra(self, name, first, last):
+    def _extra(self, name: str, first: int, last: int) -> QTextEdit.ExtraSelection:
+        """Build the highlight of a range of bytes in a column."""
         view = self.views[name]
         cursor = QTextCursor(view.document())
         limit = view.document().characterCount() - 1
@@ -366,7 +420,8 @@ class HexView(QWidget):
         selection.format.setBackground(colour)
         return selection
 
-    def _selection_changed(self, name):
+    def _selection_changed(self, name: str) -> None:
+        """Highlight the selected bytes in the other columns and say how many there are."""
         if self.syncing:
             return
         found = self._page_range(name)
@@ -387,7 +442,8 @@ class HexView(QWidget):
                 f"Selected {end - start + 1:,} byte(s): offset 0x{start:X} ({start:,}) to 0x{end:X} ({end:,})"
             )
 
-    def _show_range(self, start, length):
+    def _show_range(self, start: int, length: int) -> None:
+        """Select a range of bytes and scroll to it."""
         page = start // PAGE_BYTES
         if page != self.page:
             self._load_page(page)
@@ -399,7 +455,8 @@ class HexView(QWidget):
         self.bytes_view.setTextCursor(cursor)
         self.bytes_view.centerCursor()
 
-    def _goto(self):
+    def _goto(self) -> None:
+        """Go to the offset that was typed."""
         text = self.goto.text().strip()
         try:
             offset = int(text, 16) if HEX_PREFIX_RE.match(text) else int(text)
@@ -411,7 +468,8 @@ class HexView(QWidget):
             return
         self._show_range(offset, 1)
 
-    def _needle(self):
+    def _needle(self) -> bytes:
+        """Give the bytes to find, or no bytes if what was typed is not valid."""
         text = self.find.text()
         mode = self.mode.currentIndex()
         if mode == 0:
@@ -422,7 +480,8 @@ class HexView(QWidget):
             return bytes.fromhex(digits)
         return text.encode("utf-16-le" if mode == 2 else "utf-8", "replace")
 
-    def _find(self, forward):
+    def _find(self, forward: bool) -> None:
+        """Find the next or previous match, wrapping around at the ends."""
         needle = self._needle()
         buffer = self.buffer
         if not needle or not len(buffer):
@@ -443,7 +502,8 @@ class HexView(QWidget):
             f"Match at offset 0x{hit:X} ({hit:,}), {len(needle)} bytes{' — wrapped around' if wrapped else ''}."
         )
 
-    def text_for(self, mode):
+    def text_for(self, mode: str) -> str:
+        """Write the selected bytes in a copy mode."""
         found = self.selection_range()
         if not found:
             return ""
@@ -467,13 +527,15 @@ class HexView(QWidget):
             for row in rows
         )
 
-    def copy(self, mode):
+    def copy(self, mode: str) -> None:
+        """Copy the selected bytes to the clipboard in a copy mode."""
         text = self.text_for(mode)
         if text:
             QGuiApplication.clipboard().setText(text)
             self.status.setText(f"Copied {len(text):,} characters to the clipboard.")
 
-    def _menu(self, view, position):
+    def _menu(self, view: QPlainTextEdit, position: QPoint) -> None:
+        """Show the copy menu of a column."""
         menu = QMenu(self)
         has = self.selection_range() is not None
         copy = QAction("Copy (selected text)", self)
